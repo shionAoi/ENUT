@@ -1,0 +1,37 @@
+name: Gitflow branch policy
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+
+# Read PR metadata only. Never check out or execute code from the PR.
+permissions: {}
+
+jobs:
+  verify-source:
+    name: ENUT Gitflow / production source
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+      HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+      BASE_REPOSITORY: ${{ github.repository }}
+    steps:
+      - name: Require an ENUT release or hotfix branch
+        shell: bash
+        run: |
+          if [[ "${HEAD_REPOSITORY,,}" != "${BASE_REPOSITORY,,}" ]]; then
+            echo "Production pull requests must originate in this repository."
+            exit 1
+          fi
+
+          case "$HEAD_BRANCH" in
+            release/?*|hotfix/?*)
+              echo "Gitflow production source branch accepted."
+              ;;
+            *)
+              echo "Only release/* and hotfix/* can target main. Open feature PRs against develop."
+              exit 1
+              ;;
+          esac
