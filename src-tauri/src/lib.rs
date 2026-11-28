@@ -6,13 +6,17 @@ mod inventory;
 mod service;
 pub use discovery::{installation_candidates, Discovery, SystemDiscovery};
 pub use dto::*;
-pub use inventory::{local_usage_observation, Endpoint, LocalStatus, Observation, StatusReader};
+pub use inventory::{
+    local_usage_observation, merge_claude_mcps, merge_claude_usage, Endpoint, LocalStatus,
+    Observation, StatusReader,
+};
 pub use service::Service;
 pub mod antigravity;
 pub mod antigravity_usage;
 pub mod auth;
 pub mod auth_types;
 pub mod billing;
+pub mod claude;
 pub mod claude_inputs;
 pub mod claude_usage;
 pub mod codex;

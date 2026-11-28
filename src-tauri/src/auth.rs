@@ -129,13 +129,19 @@ pub fn valid_browser_url(s: &str) -> bool {
     let Ok(u) = reqwest::Url::parse(s) else {
         return false;
     };
-    u.scheme() == "https"
-        && u.host_str() == Some("auth.openai.com")
-        && u.port().is_none()
-        && u.username().is_empty()
-        && u.password().is_none()
-        && u.path() == "/codex/device"
-        && u.fragment().is_none()
+    if u.scheme() != "https"
+        || u.port().is_some()
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.fragment().is_some()
+    {
+        return false;
+    }
+    matches!(
+        (u.host_str(), u.path()),
+        (Some("auth.openai.com"), "/codex/device")
+            | (Some("accounts.google.com"), "/o/oauth2/auth")
+    )
 }
 enum Driver {
     Codex(CodexSession),

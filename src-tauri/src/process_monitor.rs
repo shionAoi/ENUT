@@ -42,7 +42,14 @@ fn is_wrapper_runtime(name: &str) -> bool {
     ) || lower.starts_with("python3.")
 }
 
-fn match_vendor_binary(name: &str) -> Option<&'static str> {
+fn is_version_string(name: &str) -> bool {
+    let s = clean_exe_name(name);
+    !s.is_empty()
+        && s.contains('.')
+        && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+fn match_vendor_binary(name: &str, cmd: &[String]) -> Option<&'static str> {
     let lower = clean_exe_name(name).to_ascii_lowercase();
     if lower.starts_with("codex-")
         && [
@@ -60,6 +67,15 @@ fn match_vendor_binary(name: &str) -> Option<&'static str> {
         .any(|tag| lower.contains(tag))
     {
         return Some("codex");
+    }
+    if is_version_string(name) {
+        if let Some(exe) = cmd.first() {
+            let norm = exe.replace('\\', "/").to_ascii_lowercase();
+            if norm.contains("/.local/share/claude/versions/") || norm.contains("/claude/versions/")
+            {
+                return Some("claude");
+            }
+        }
     }
     None
 }
@@ -103,12 +119,32 @@ pub fn direct_agent(proc: &RawProcess) -> Option<&'static str> {
             return Some(id);
         }
     }
-    if let Some(id) = match_vendor_binary(&proc.name) {
+    if let Some(id) = match_vendor_binary(&proc.name, &proc.cmd) {
         return Some(id);
     }
     if is_wrapper_runtime(&proc.name) {
-        for arg in proc.cmd.iter().skip(1) {
-            if arg.is_empty() || arg.starts_with('-') {
+        let mut skip_next = false;
+        for arg in proc.cmd.iter().skip(1).take(16) {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if arg.is_empty() {
+                continue;
+            }
+            if arg.starts_with('-') {
+                if matches!(
+                    arg.as_str(),
+                    "-r" | "--require"
+                        | "--import"
+                        | "--loader"
+                        | "--experimental-loader"
+                        | "-C"
+                        | "--conditions"
+                        | "-m"
+                ) {
+                    skip_next = true;
+                }
                 continue;
             }
             return match_script_arg(arg);

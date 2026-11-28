@@ -310,10 +310,10 @@ impl<D: Discovery, R: StatusReader> Service<D, R> {
                     "opencode" => "Approve OpenCode status APIs and read-only local session database token history (ccusage method) for supported limits, recorded tokens, MCP status and skill names.",
                     "hermes" => "Approve Hermes provider quota reporting, local Context metadata, and read-only state.db token history (ccusage method). No chat session is started.",
                     _ if local => "Approval permits only GET model inventory at the standard loopback endpoint. No inference, credentials, or usage logs.",
-                    _ => "Approve read-only local session token history (ccusage method) and Context metadata. Subscription credentials are never collected by this monitor.",
+                    _ => "Approve Claude Code quota reporting, read-only local session token history (ccusage method), and Context metadata. Subscription credentials are never collected by this monitor.",
                 }.into(),
                 models: vec![], usage: None, reported_period_usage: None, saved_period_usage: None, quotas: vec![], updated_at: None,
-                capabilities: if local { vec!["modelInventory".into()] } else if matches!(id, "codex" | "antigravity" | "hermes" | "opencode") { vec!["quota".into(),"localUsage".into(),"history".into(),"context".into()] } else if id == "gemini" { vec!["localUsage".into(),"history".into()] } else { vec!["localUsage".into(),"history".into(),"context".into()] },
+                capabilities: if local { vec!["modelInventory".into()] } else if matches!(id, "codex" | "claude" | "antigravity" | "hermes" | "opencode") { vec!["quota".into(),"localUsage".into(),"history".into(),"context".into()] } else if id == "gemini" { vec!["localUsage".into(),"history".into()] } else { vec!["localUsage".into(),"history".into(),"context".into()] },
                 usage_history: vec![], model_usage: vec![], partial_usage:None, model_history:vec![], context:None, authentication:None, active_sessions:None,
             });
             if allowed {
@@ -428,11 +428,12 @@ impl<D: Discovery, R: StatusReader> Service<D, R> {
                 if !self.current(&id, &generation) {
                     continue;
                 }
-                let seconds = if matches!(id.as_str(), "antigravity" | "opencode" | "hermes") {
-                    30
-                } else {
-                    5
-                };
+                let seconds =
+                    if matches!(id.as_str(), "codex" | "claude" | "antigravity" | "opencode" | "hermes") {
+                        30
+                    } else {
+                        5
+                    };
                 let read = tokio::time::timeout(
                     std::time::Duration::from_secs(seconds),
                     STATUS_SCAN.scope(

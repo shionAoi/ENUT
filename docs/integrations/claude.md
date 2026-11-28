@@ -90,3 +90,17 @@ for additional instrumentation; native stats-cache data is not substituted.
 These document API/SDK behavior and storage locations, not a stable persisted
 accounting schema. The TypeScript SDK source URL inspected during research
 returned 404; no source-visible transcript contract is claimed from it.
+
+## Native control-channel quota and live MCP status
+
+When Claude monitoring is approved, `claude.rs` may query the installed
+`claude` executable over its non-inference `stream-json` control channel
+(`-p --no-session-persistence --settings {"disableAllHooks":true}
+--output-format stream-json --verbose --input-format stream-json` inside an
+isolated temporary working directory). It sends only allowlisted
+`control_request` messages (`initialize`, `get_usage` with
+`skip_behaviors: true`, and `mcp_status`), maps `rate_limits` windows
+(`five_hour`, `seven_day`, optional `seven_day_sonnet` / `model_scoped`) to
+remaining percentages, and merges live MCP server statuses with home-scoped
+`.claude.json` and `.claude/settings.json` metadata. No prompt is sent, no
+model turn runs, and `~/.claude/.credentials.json` is never read directly.

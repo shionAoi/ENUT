@@ -13,10 +13,14 @@ import { icon } from './icons.ts';
 import { permissionDetails } from './permissions.ts';
 import { mountAuth } from './auth-ui.ts';
 import { connectIntegration } from './connect.ts';
+import { bootConnecting } from './connection-actions.ts';
+import { appLog, captureGlobalErrors, clearLog, formatLog, log, logged, onLog, trackAgents } from './app-log.ts';
 import { connectionHint } from './connection-actions.ts';
 import './style.css';
 import './toolbox.css';
 
+captureGlobalErrors(window);
+const ipc = logged((command, args) => invoke(command, args));
 let savedLang: string | null = null;
 try { savedLang = localStorage.getItem('ai-monitor-lang'); } catch { /* Optional preference storage. */ }
 let lang: Lang = resolveLang(savedLang);
@@ -31,6 +35,8 @@ document.documentElement.dataset.desktop = String(desktop);
 get('hide-window').hidden = !desktop;
 root.classList.add('compact');
 const expanded = new Set<string>();
+const connecting = new Set<string>();
+let booting = isTauri();
 let activePage = 'tools';
 let filter: KindFilter = 'all';
 let usageTool = 'total';
@@ -46,13 +52,14 @@ let pendingAgent: Agent | null = null;
 let pendingLogin = false;
 let pendingBilling: 'openai' | 'anthropic' | null = null;
 let timer: ReturnType<typeof setTimeout> | undefined;
+let lastNotice = '';
 
 async function refreshControl() {
   clearTimeout(controlTimer);
   if (!desktop || document.hidden || activePage !== 'control' || controlBusy) return;
   controlBusy = true;
   try {
-    controlSnapshot = await invoke<ProcessControlSnapshot>('read_process_control');
+    controlSnapshot = await ipc('read_process_control') as ProcessControlSnapshot;
     if (activePage === 'control') render();
   } catch { /* Keep previous control reading on transient sampling error. */ }
   finally {
@@ -70,6 +77,23 @@ function scheduleControl() {
 const dialog = get<HTMLDialogElement>('permission');
 const billingDialog = get<HTMLDialogElement>('billing-dialog');
 const storageDialog = get<HTMLDialogElement>('usage-storage');
+const logsDialog = get<HTMLDialogElement>('app-logs');
+const logsContent = get('app-logs-content');
+const renderLogs = () => { logsContent.textContent = appLog.length ? formatLog() : tr(lang, 'logsEmpty'); };
+onLog(() => { if (logsDialog.open) renderLogs(); });
+get('open-logs').addEventListener('click', () => { renderLogs(); logsDialog.showModal(); logsContent.scrollTop = logsContent.scrollHeight; });
+get('clear-logs').addEventListener('click', clearLog);
+get('copy-logs').addEventListener('click', async () => {
+  const copy = get('copy-logs');
+  try {
+    await navigator.clipboard.writeText(formatLog());
+    copy.textContent = tr(lang, 'logsCopied');
+    setTimeout(() => { copy.textContent = tr(lang, 'copyLogs'); }, 1500);
+  } catch {
+    // Clipboard can be denied by the webview; select the text so Ctrl+C still works.
+    getSelection()?.selectAllChildren(logsContent);
+  }
+});
 
 get('usage-storage-button').addEventListener('click', async () => {
   const path = get('usage-storage-path');
@@ -77,14 +101,14 @@ get('usage-storage-button').addEventListener('click', async () => {
   storageDialog.showModal();
   if (!desktop) return;
   try {
-    path.textContent = await invoke<string>('usage_storage_directory');
+    path.textContent = await ipc('usage_storage_directory') as string;
   } catch {
     path.textContent = tr(lang, 'storageUnavailable');
   }
 });
 
 // Tauri 2 arguments are camelCase: https://v2.tauri.app/develop/calling-rust/#passing-arguments
-const monitor = new Monitor(desktop, (command, args) => invoke<Snapshot>(command, args), render, () => lang);
+const monitor = new Monitor(desktop, logged((command, args) => invoke<Snapshot>(command, args)), render, () => lang);
 
 function applyLanguage() {
   document.documentElement.lang = lang;
@@ -123,7 +147,7 @@ function render() {
   const agents = selectAgents(monitor.snapshot.agents, filter);
   const billing = (monitor.snapshot.billing ?? []).filter(r => agents.some(a => (r.provider === 'openai' && a.id === 'codex') || (r.provider === 'anthropic' && a.id === 'claude')));
   get('billing').innerHTML = renderBilling(agents, billing, desktop, lang);
-  get('agents').innerHTML = renderTools(agents, 'quotas', desktop, monitor.approved, expanded, Date.now(), lang);
+  get('agents').innerHTML = renderTools(agents, 'quotas', desktop, monitor.approved, expanded, Date.now(), lang, booting ? bootConnecting(agents, monitor.approved, connecting) : connecting);
   if (usageTool !== 'total' && !monitor.snapshot.agents.some(agent => agent.installed && agent.id === usageTool)) {
     usageTool = 'total';
     usageModel = null;
@@ -134,6 +158,9 @@ function render() {
   get('control-content').innerHTML = renderEzControl(controlSnapshot, monitor.approved, collapsedControl, desktop, lang);
   get('tool-count').textContent = String(monitor.snapshot.agents.filter(a => a.installed).length);
   get('agents').setAttribute('aria-busy', String(monitor.busy));
+  trackAgents(monitor.snapshot.agents);
+  if (monitor.notice && monitor.notice !== lastNotice) log('warn', monitor.notice);
+  lastNotice = monitor.notice;
   const notices = [monitor.notice].filter(Boolean);
   get('warnings').textContent = monitor.snapshot.warnings.join(' ');
   get('notice').textContent = notices.join(' · ');
@@ -199,7 +226,7 @@ get('language').addEventListener('click', () => {
   render();
 });
 get('hide-window').addEventListener('click', () => {
-  void invoke('hide_to_tray').catch(() => {
+  void ipc('hide_to_tray').catch(() => {
     monitor.setNoticeKey('noticeTrayUnavailable');
     render();
   });
@@ -290,7 +317,7 @@ root.addEventListener('click', event => {
       if (activePage === 'control') void refreshControl();
     });
   }
-  if (button.dataset.action === 'connect' || button.dataset.action === 'login') {
+  if ((button.dataset.action === 'connect' || button.dataset.action === 'login') && !connecting.has(agent.id)) {
     pendingAgent = agent;
     pendingLogin = (button.dataset.action === 'login' && agent.authentication === 'required') || (button.dataset.action === 'connect' && agent.id === 'antigravity');
     get('permission-title').textContent = `${pendingLogin ? tr(lang, 'loginTo') : tr(lang, 'connectLabel')} ${agent.name}`;
@@ -315,8 +342,12 @@ dialog.addEventListener('close', () => {
       schedule();
       if (activePage === 'control') void refreshControl();
     };
+    connecting.add(agent.id);
+    render();
     void (login ? auth.openConnect(agent.id, grant) : connectIntegration(agent.id, auth.openConnect, grant)).catch(() => {
       monitor.setNoticeKey('noticeConnectFailed');
+    }).finally(() => {
+      connecting.delete(agent.id);
       render();
     });
   }
@@ -340,6 +371,8 @@ async function update() {
   // Discovery reads installation state only; refresh remains permission-gated in the backend.
   await monitor.refresh(true);
   if (!monitor.failures) await monitor.refresh();
+  // A busy monitor means another update owns the in-flight refresh; keep the boot spinner until it ends.
+  if (booting && !monitor.busy) { booting = false; render(); }
   schedule();
 }
 function schedule() {
