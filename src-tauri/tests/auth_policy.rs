@@ -28,6 +28,9 @@ fn provider_methods_come_from_safe_oauth_discovery_not_frontend_arguments() {
 #[test]
 fn browser_opening_has_no_frontend_url_or_shell_escape() {
     assert!(valid_browser_url("https://auth.openai.com/codex/device"));
+    assert!(valid_browser_url(
+        "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=test"
+    ));
     for v in [
         "http://auth.openai.com/codex/device",
         "https://auth.openai.com.evil/codex/device",
@@ -35,6 +38,10 @@ fn browser_opening_has_no_frontend_url_or_shell_escape() {
         "file:///private",
         "javascript:alert(1)",
         "https://auth.openai.com:444/codex/device",
+        "http://accounts.google.com/o/oauth2/auth",
+        "https://accounts.google.com.evil/o/oauth2/auth",
+        "https://accounts.google.com/other",
+        "https://accounts.google.com:444/o/oauth2/auth",
     ] {
         assert!(!valid_browser_url(v));
     }

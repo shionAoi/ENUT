@@ -174,6 +174,8 @@ fn launchable(path: &Path) -> bool {
 
 pub(crate) fn command(path: &Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(path);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     #[cfg(unix)]
     if let Some(bin) = path.parent().filter(|p| p.is_absolute()) {
         let mut paths = std::env::var_os("PATH")
@@ -204,7 +206,7 @@ pub async fn read() -> Result<Observation, String> {
         .map_err(|_| UNAVAILABLE)?;
     let output = child.stdin.take().ok_or(UNAVAILABLE)?;
     let input = child.stdout.take().ok_or(UNAVAILABLE)?;
-    let result = tokio::time::timeout(std::time::Duration::from_secs(4), exchange(input, output))
+    let result = tokio::time::timeout(std::time::Duration::from_secs(12), exchange(input, output))
         .await
         .unwrap_or_else(|_| Err(UNAVAILABLE.into()));
     let _ = child.kill().await;

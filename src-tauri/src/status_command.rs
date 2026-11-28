@@ -101,9 +101,9 @@ impl ProcessRunner {
     }
 }
 static NEXT: AtomicU64 = AtomicU64::new(0);
-struct Neutral(PathBuf);
+pub(crate) struct Neutral(pub(crate) PathBuf);
 impl Neutral {
-    fn create() -> Result<Self, String> {
+    pub(crate) fn create() -> Result<Self, String> {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| ERROR)?
@@ -113,6 +113,7 @@ impl Neutral {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut b = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -143,6 +144,8 @@ impl CommandRunner for ProcessRunner {
             }
             let cwd = Neutral::create()?;
             let mut command = Command::new(path);
+            #[cfg(windows)]
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
             command
                 .args(op.args())
                 .current_dir(&cwd.0)

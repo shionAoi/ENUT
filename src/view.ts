@@ -118,7 +118,7 @@ function toolQuotaDetails(agent: Agent, now: number, lang: Lang = 'en'): string 
   }).join('');
 }
 
-export function renderTools(agents: Agent[], view: View, desktop: boolean, approved: Set<string>, expanded: Set<string>, now = Date.now(), lang: Lang = 'en'): string {
+export function renderTools(agents: Agent[], view: View, desktop: boolean, approved: Set<string>, expanded: Set<string>, now = Date.now(), lang: Lang = 'en', connecting: Set<string> = new Set()): string {
   const installed=agents.filter(agent=>agent.installed).map(presentAgent);
   if (!installed.length) return renderAgents([],view,desktop,approved,lang);
   return `<div class="tool-list">${installed.map(agent=>{
@@ -136,7 +136,7 @@ export function renderTools(agents: Agent[], view: View, desktop: boolean, appro
         <span class="quota-help-wrap"><button type="button" class="quota-help" id="tool-help-${agent.id}" aria-label="${e(tr(lang, 'aboutActionForTool', { action: action.label, tool: agent.name }))}" aria-describedby="help-${agent.id}">?</button>
         <span class="quota-tooltip" id="help-${agent.id}" role="tooltip">${e(help)}</span></span>
       </div></div>
-      <button class="tool-connect ${action.action==='revoke'?'':'primary'}" type="button" data-action="${action.action}" data-agent="${agent.id}" ${desktop?'':'disabled'}>${action.label}</button></div>
+      ${connecting.has(agent.id)?`<button class="tool-connect primary" type="button" data-agent="${agent.id}" disabled aria-busy="true"><span class="spinner" aria-hidden="true"></span>${tr(lang,'connectingLabel')}</button>`:`<button class="tool-connect ${action.action==='revoke'?'':'primary'}" type="button" data-action="${action.action}" data-agent="${agent.id}" ${desktop?'':'disabled'}>${action.label}</button>`}</div>
       <div class="quota-summary">${summary}<button type="button" class="quota-details-toggle" data-action="details" data-agent="${agent.id}" aria-label="${e(tr(lang, 'quotaDetailsForTool', { tool: agent.name }))}" aria-expanded="${open}" aria-controls="detail-${agent.id}">${tr(lang,'quotaDetails')}</button></div>
       <div id="detail-${agent.id}" class="tool-details" ${open?'':'hidden'}>${content}
         ${allowed&&action.action!=='revoke'?`<button type="button" data-action="revoke" data-agent="${agent.id}" ${desktop?'':'disabled'}>${tr(lang,'revokeAccess')}</button>`:''}

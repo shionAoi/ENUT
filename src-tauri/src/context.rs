@@ -11,6 +11,7 @@ use cap_std::{
 use serde_json::Value;
 use std::{collections::BTreeSet, io::Read, path::Path};
 const MAX_FILE: u64 = 256 * 1024;
+const MAX_CLAUDE_JSON: u64 = 4 * 1024 * 1024;
 const MAX_ENTRIES: usize = 1024;
 const NOTE:&str="Home-scoped metadata only; MCPs are configured, not confirmed connected. Missing, linked, invalid, oversized or inaccessible files are omitted, not zero connected servers. Project, plugin, custom paths and profile overrides are not scanned; installed skills are not proof of activation.";
 
@@ -22,7 +23,7 @@ fn directory(root: &Dir, parts: &[&str]) -> Result<Dir, String> {
     }
     Ok(d)
 }
-fn text(root: &Dir, parts: &[&str]) -> Result<String, String> {
+fn text_with_limit(root: &Dir, parts: &[&str], limit: u64) -> Result<String, String> {
     let (file, dirs) = parts.split_last().ok_or(INVALID)?;
     let d = directory(root, dirs)?;
     let mut o = OpenOptions::new();
@@ -34,39 +35,46 @@ fn text(root: &Dir, parts: &[&str]) -> Result<String, String> {
     }
     let f = d.open_with(file, &o).map_err(|_| INVALID)?;
     let m = f.metadata().map_err(|_| INVALID)?;
-    if !m.is_file() || m.len() > MAX_FILE {
+    if !m.is_file() || m.len() > limit {
         return Err(INVALID.into());
     }
     let mut out = String::new();
-    f.take(MAX_FILE + 1)
+    f.take(limit + 1)
         .read_to_string(&mut out)
         .map_err(|_| INVALID)?;
-    if out.len() > MAX_FILE as usize {
+    if out.len() > limit as usize {
         return Err(INVALID.into());
     }
     Ok(out)
 }
-fn config(root: &Dir, id: &str) -> Result<Value, String> {
+fn configs(root: &Dir, id: &str) -> Vec<Value> {
     match id {
-        "codex" => {
-            let t: toml::Value =
-                toml::from_str(&text(root, &[".codex", "config.toml"])?).map_err(|_| INVALID)?;
-            serde_json::to_value(t).map_err(|_| INVALID.into())
-        }
-        "claude" => {
-            serde_json::from_str(&text(root, &[".claude.json"])?).map_err(|_| INVALID.into())
-        }
-        "antigravity" => {
-            serde_json::from_str(&text(root, &[".gemini", "config", "mcp_config.json"])?)
-                .map_err(|_| INVALID.into())
-        }
-        "hermes" => {
-            let t: serde_yaml::Value =
-                serde_yaml::from_str(&text(root, &[".hermes", "config.yaml"])?)
-                    .map_err(|_| INVALID)?;
-            serde_json::to_value(t).map_err(|_| INVALID.into())
-        }
-        _ => Err(INVALID.into()),
+        "codex" => text_with_limit(root, &[".codex", "config.toml"], MAX_FILE)
+            .ok()
+            .and_then(|s| toml::from_str::<toml::Value>(&s).ok())
+            .and_then(|t| serde_json::to_value(t).ok())
+            .into_iter()
+            .collect(),
+        "claude" => [
+            text_with_limit(root, &[".claude.json"], MAX_CLAUDE_JSON),
+            text_with_limit(root, &[".claude", "settings.json"], MAX_FILE),
+        ]
+        .into_iter()
+        .filter_map(|r| r.ok())
+        .filter_map(|s| serde_json::from_str::<Value>(&s).ok())
+        .collect(),
+        "antigravity" => text_with_limit(root, &[".gemini", "config", "mcp_config.json"], MAX_FILE)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .into_iter()
+            .collect(),
+        "hermes" => text_with_limit(root, &[".hermes", "config.yaml"], MAX_FILE)
+            .ok()
+            .and_then(|s| serde_yaml::from_str::<serde_yaml::Value>(&s).ok())
+            .and_then(|t| serde_json::to_value(t).ok())
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
     }
 }
 fn skills(
@@ -77,7 +85,7 @@ fn skills(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     check_cancelled(cancelled)?;
-    if let Ok(manifest) = text(d, &["SKILL.md"]) {
+    if let Ok(manifest) = text_with_limit(d, &["SKILL.md"], MAX_FILE) {
         // Only validated folder metadata is displayed; never parse or publish instructions.
         if manifest.starts_with("---\n") || manifest.starts_with("---\r\n") {
             return Ok(());
@@ -100,7 +108,7 @@ fn skills(
         let Ok(child) = d.open_dir_nofollow(&name) else {
             continue;
         };
-        if let Ok(manifest) = text(&child, &["SKILL.md"]) {
+        if let Ok(manifest) = text_with_limit(&child, &["SKILL.md"], MAX_FILE) {
             if manifest.starts_with("---\n") || manifest.starts_with("---\r\n") {
                 if names.len() >= 256 {
                     return Err(INVALID.into());
@@ -144,22 +152,25 @@ pub(crate) fn read_local_until(
         note: NOTE.into(),
         ..Default::default()
     };
-    if let Ok(v) = config(&root, id) {
-        let key = if id == "codex" || id == "hermes" {
-            "mcp_servers"
-        } else {
-            "mcpServers"
-        };
+    let key = if id == "codex" || id == "hermes" {
+        "mcp_servers"
+    } else {
+        "mcpServers"
+    };
+    let mut seen_mcps = BTreeSet::new();
+    for v in configs(&root, id) {
         if let Some(map) = v[key].as_object().filter(|m| m.len() <= 256) {
             for (name, entry) in map {
                 if !entry.is_object() {
                     continue;
                 }
                 if let Ok(name) = cmd::label(&Value::String(name.clone())) {
-                    out.mcps.push(McpInfo {
-                        name,
-                        status: "configured".into(),
-                    });
+                    if out.mcps.len() < 256 && seen_mcps.insert(name.clone()) {
+                        out.mcps.push(McpInfo {
+                            name,
+                            status: "configured".into(),
+                        });
+                    }
                 }
             }
         }

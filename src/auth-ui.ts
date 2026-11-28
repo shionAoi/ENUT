@@ -1,11 +1,12 @@
 import {invoke} from '@tauri-apps/api/core';
 import {AuthFlow,terminalAuth} from './auth-flow.ts';
+import {logged} from './app-log.ts';
 import {tr,type Lang,type TranslationKey} from './i18n.ts';
 
 export function mountAuth(root:HTMLElement,desktop:boolean,pause:(tool:string)=>Promise<void>,refresh:()=>Promise<void>,getLang:()=>Lang=()=>'en'){
- const flow=new AuthFlow((command,args)=>invoke(command,args));
+ const flow=new AuthFlow(logged((command,args)=>invoke(command,args)));
  const dialog=document.createElement('dialog');dialog.id='native-auth';dialog.setAttribute('aria-labelledby','auth-title');
-  dialog.innerHTML=`<h2 id="auth-title">Sign in</h2><p id="auth-intro-1" class="meta">Native sign-in can open your browser and saves credentials in the selected tool. It may change that tool’s active account. Cancelling here does not log out an existing account.</p><p id="auth-intro-2" class="meta">Monitoring pauses during login. After finishing, use Connect to approve quota access for the signed-in account.</p><p id="auth-error" role="status"></p><div id="auth-choices"><label id="auth-provider-label" for="auth-provider">Provider / account service</label><select id="auth-provider"></select><p id="auth-provider-hint" class="meta">Choose the account on the provider’s sign-in page; no password is entered here.</p><label id="auth-method-label" for="auth-method">Sign-in method</label><select id="auth-method"></select><button id="auth-start" type="button" class="primary">Start native sign-in</button></div><section id="auth-progress" hidden><p id="auth-message" role="status"></p><p id="auth-url" class="meta"></p><p id="auth-device"></p><button id="auth-open" type="button" hidden>Open provider sign-in page</button><pre id="auth-output" aria-label="Native sign-in instructions"></pre><section id="auth-paste"><h3 id="auth-paste-title">Return here after browser sign-in</h3><p class="meta">If Antigravity or another provider asks you to paste a login code back, enter that authorization code or redirect URL here and select Submit code to native tool. The native tool saves the login; this monitor does not store the code. Device codes must be entered on the provider website instead. Never paste a password, API key or access token.</p><form id="auth-code-form"><label id="auth-code-label" for="auth-code">Authorization code or redirect URL</label><input id="auth-code" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="1024"><button id="auth-submit" type="submit">Submit code to native tool</button></form></section></section><div class="dialog-actions"><button id="auth-close" type="button">Cancel / close</button></div>`;
+  dialog.innerHTML=`<h2 id="auth-title">Sign in</h2><p id="auth-intro-1" class="meta">Native sign-in can open your browser and saves credentials in the selected tool. It may change that tool’s active account. Cancelling here does not log out an existing account.</p><p id="auth-intro-2" class="meta">Monitoring pauses during login. After finishing, use Connect to approve quota access for the signed-in account.</p><p id="auth-error" role="status"></p><div id="auth-choices"><label id="auth-provider-label" for="auth-provider">Provider / account service</label><select id="auth-provider"></select><p id="auth-provider-hint" class="meta">Choose the account on the provider’s sign-in page; no password is entered here.</p><label id="auth-method-label" for="auth-method">Sign-in method</label><select id="auth-method"></select><button id="auth-start" type="button" class="primary">Start native sign-in</button></div><section id="auth-progress" hidden><p id="auth-message" role="status"></p><p id="auth-url" class="meta"></p><p id="auth-device"></p><div id="auth-url-actions" class="auth-url-actions" hidden><button id="auth-open" type="button" class="primary">Open provider sign-in page</button><button id="auth-copy" type="button">Copy link</button></div><pre id="auth-output" aria-label="Native sign-in instructions"></pre><section id="auth-paste"><h3 id="auth-paste-title">Return here after browser sign-in</h3><p class="meta">If Antigravity or another provider asks you to paste a login code back, enter that authorization code or redirect URL here and select Submit code to native tool. The native tool saves the login; this monitor does not store the code. Device codes must be entered on the provider website instead. Never paste a password, API key or access token.</p><form id="auth-code-form"><label id="auth-code-label" for="auth-code">Authorization code or redirect URL</label><input id="auth-code" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="1024"><button id="auth-submit" type="submit">Submit code to native tool</button></form></section></section><div class="dialog-actions"><button id="auth-close" type="button">Cancel / close</button></div>`;
   root.append(dialog);
  const get=<T extends HTMLElement=HTMLElement>(id:string)=>dialog.querySelector<T>(`#${id}`)!;
  const provider=get<HTMLSelectElement>('auth-provider'),method=get<HTMLSelectElement>('auth-method');
@@ -31,6 +32,7 @@ export function mountAuth(root:HTMLElement,desktop:boolean,pause:(tool:string)=>
   get('auth-method-label').textContent=tr(lang,'authMethodLabel');
   get('auth-start').textContent=tr(lang,'authStartBtn');
   get('auth-open').textContent=tr(lang,'authOpenBtn');
+  get('auth-copy').textContent=tr(lang,'authCopyBtn');
   get('auth-output').setAttribute('aria-label',tr(lang,'authOutputAria'));
   get('auth-paste-title').textContent=tr(lang,'authPasteHeading');
   codeHint.textContent=tr(lang,'authPasteBody');
@@ -45,15 +47,22 @@ export function mountAuth(root:HTMLElement,desktop:boolean,pause:(tool:string)=>
   if(flow.view)render();
  }
  function methods(){method.replaceChildren();for(const c of flow.choices.filter(c=>c.provider===provider.value))method.add(new Option(c.label,c.id));get<HTMLButtonElement>('auth-start').disabled=!method.options.length;}
+ function extractOutputUrl(output:string):string|null{
+  const m=output.match(/https:\/\/[^\s"'<>[\]]+/);
+  return m?m[0].replace(/[),;]+$/,''):null;
+ }
  function render(){
   const lang=getLang();
   const v=flow.view;get('auth-choices').hidden=!!v;get('auth-progress').hidden=!v;
   if(!v)return;
+  const copyUrl=v.url??extractOutputUrl(v.output);
   get('auth-message').textContent=v.message;
-  get('auth-url').textContent=v.url??'';
+  get('auth-url').textContent=copyUrl??'';
   get('auth-device').textContent=v.userCode?tr(lang,'authDeviceCodePrompt',{code:v.userCode}):'';
   get('auth-output').textContent=v.output;
+  get('auth-url-actions').hidden=!v.url&&!copyUrl;
   get('auth-open').hidden=!v.url;
+  get('auth-copy').hidden=!copyUrl;
   get('auth-paste').hidden=v.kind!=='native'||v.state!=='waiting';
    if(terminalAuth(v.state)){
     get<HTMLInputElement>('auth-code').value='';
@@ -115,6 +124,27 @@ export function mountAuth(root:HTMLElement,desktop:boolean,pause:(tool:string)=>
   void start(method.value,own).catch(()=>{if(own===serial)setErrorKey('authStartPausedError');}).finally(()=>{busy=false;});
  });
  get('auth-open').addEventListener('click',()=>{void flow.openBrowser().catch(()=>setErrorKey('authOpenBrowserError'));});
+ let copyReset:ReturnType<typeof setTimeout>|undefined;
+ get('auth-copy').addEventListener('click',()=>{
+  const url=flow.view?.url??extractOutputUrl(flow.view?.output??'');if(!url)return;
+  const copyFallback=()=>{
+   const area=document.createElement('textarea');
+   area.value=url;area.setAttribute('readonly','');area.style.position='fixed';area.style.opacity='0';
+   dialog.append(area);area.select();
+   const ok=document.execCommand('copy');
+   area.remove();
+   if(!ok)throw Error('Copy failed');
+  };
+  const run=navigator.clipboard?.writeText
+   ?navigator.clipboard.writeText(url).catch(()=>copyFallback())
+   :Promise.resolve().then(()=>copyFallback());
+  void run.then(()=>{
+   setErrorKey('authCopySuccess');
+   clearTimeout(copyReset);
+   get('auth-copy').textContent=tr(getLang(),'authCopiedBtn');
+   copyReset=setTimeout(()=>{get('auth-copy').textContent=tr(getLang(),'authCopyBtn');},2000);
+  }).catch(()=>setErrorKey('authCopyError'));
+ });
  get<HTMLFormElement>('auth-code-form').addEventListener('submit',event=>{
   event.preventDefault();const field=get<HTMLInputElement>('auth-code');let code=field.value;field.value='';
    void flow.submit(code).then(()=>{setErrorKey('authCodeSent');}).catch(()=>setErrorKey('authCodeSubmitError'));code='';

@@ -41,7 +41,7 @@ impl Endpoint {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Observation {
     pub models: Vec<Model>,
     pub quotas: Vec<crate::Quota>,
@@ -237,34 +237,45 @@ impl StatusReader for LocalStatus {
             }
             if matches!(id.as_str(), "claude" | "gemini") {
                 let claude = id == "claude";
-                let result = if let Some(home) = home {
-                    let extra = match id.as_str() {
-                        "claude" => crate::usage::extra_roots_from_env("CLAUDE_CONFIG_DIR", &home),
-                        "gemini" => crate::usage::extra_roots_from_env("GEMINI_DATA_DIR", &home),
-                        _ => vec![],
-                    };
-                    Self::scan_blocking(
-                        move |cancelled| {
-                            local_usage_observation_with_roots(
-                                &home,
-                                &extra,
-                                &id,
-                                chrono::Utc::now(),
-                                cancelled,
-                            )
-                        },
-                        "Local usage reader unavailable.",
-                    )
-                    .await
-                } else {
-                    Err("Local usage home unavailable.".into())
+                let read_local = async {
+                    if let Some(home) = home {
+                        let extra = match id.as_str() {
+                            "claude" => {
+                                crate::usage::extra_roots_from_env("CLAUDE_CONFIG_DIR", &home)
+                            }
+                            "gemini" => crate::usage::extra_roots_from_env("GEMINI_DATA_DIR", &home),
+                            _ => vec![],
+                        };
+                        Self::scan_blocking(
+                            move |cancelled| {
+                                local_usage_observation_with_roots(
+                                    &home,
+                                    &extra,
+                                    &id,
+                                    chrono::Utc::now(),
+                                    cancelled,
+                                )
+                            },
+                            "Local usage reader unavailable.",
+                        )
+                        .await
+                    } else {
+                        Err("Local usage home unavailable.".into())
+                    }
                 };
                 if !claude {
-                    return result;
+                    return read_local.await;
                 }
+                let (ctrl, local_res) = tokio::join!(crate::claude::read(), read_local);
+                let (quota_res, live_mcps) = match ctrl {
+                    Ok(c) => (Ok(c.observation), c.mcps),
+                    Err(e) => (Err(e), Vec::new()),
+                };
+                let result = merge_claude_usage(quota_res, local_res);
                 let result =
                     attach_session_activity(result, crate::session_activity::read_claude().await);
-                return attach_local_context(result, "claude").await;
+                let result = attach_local_context(result, "claude").await;
+                return merge_claude_mcps(result, live_mcps);
             }
             if id != "ollama" && id != "lmstudio" {
                 return Err(match id.as_str() {
@@ -427,6 +438,78 @@ async fn attach_local_context(
             })
         }
         (Err(message), _) => Err(message),
+    }
+}
+
+pub fn merge_claude_usage(
+    quota_obs: Result<Observation, String>,
+    local_obs: Result<Observation, String>,
+) -> Result<Observation, String> {
+    match (quota_obs, local_obs) {
+        (Ok(mut q), Ok(l)) => {
+            if q.models.is_empty() {
+                q.models = l.models;
+            }
+            q.usage = l.usage;
+            q.history = l.history;
+            q.model_usage = l.model_usage;
+            q.partial_usage = l.partial_usage;
+            q.model_history = l.model_history;
+            if q.authentication.as_deref() != Some("required") {
+                if !q.quotas.is_empty() && q.usage.is_some() {
+                    q.message = Some(format!(
+                        "Claude Code quotas and local token history over the last {} UTC days (ccusage method).",
+                        crate::usage::RETAINED_USAGE_DAYS
+                    ));
+                } else if q.partial_usage.is_some() || q.usage.is_some() {
+                    q.message = l.message.or(q.message);
+                }
+            }
+            Ok(q)
+        }
+        (Ok(q), Err(_)) => Ok(q),
+        (Err(_), Ok(l)) => Ok(l),
+        (Err(_), Err(l_err)) => Err(l_err),
+    }
+}
+
+pub fn merge_claude_mcps(
+    observation: Result<Observation, String>,
+    live_mcps: Vec<crate::McpInfo>,
+) -> Result<Observation, String> {
+    if live_mcps.is_empty() {
+        return observation;
+    }
+    match observation {
+        Ok(mut o) => {
+            let ctx = o.context.get_or_insert_with(Default::default);
+            let mut merged = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for m in live_mcps {
+                if merged.len() < 256 && seen.insert(m.name.clone()) {
+                    merged.push(m);
+                }
+            }
+            for m in ctx.mcps.drain(..) {
+                if merged.len() < 256 && seen.insert(m.name.clone()) {
+                    merged.push(m);
+                }
+            }
+            ctx.mcps = merged;
+            if ctx.note.is_empty() || ctx.note.starts_with("Context metadata unavailable") {
+                ctx.note = "Live Claude Code MCP status and home-scoped skills.".into();
+            }
+            Ok(o)
+        }
+        Err(message) => Ok(Observation {
+            context: Some(crate::ContextInfo {
+                mcps: live_mcps.into_iter().take(256).collect(),
+                skills: Vec::new(),
+                note: "Live Claude Code MCP status; local usage history is unavailable.".into(),
+            }),
+            message: Some(message),
+            ..Default::default()
+        }),
     }
 }
 

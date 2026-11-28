@@ -188,3 +188,51 @@ fn wrapper_matching_and_task_sanitization_strip_secrets_and_private_paths() {
     assert!(!sanitized.contains("/home/shion"));
     assert!(sanitized.starts_with("curl "));
 }
+
+#[test]
+fn claude_versioned_binary_and_wrapper_value_flags_are_matched() {
+    let node_preloaded = RawProcess {
+        pid: 10,
+        parent_pid: None,
+        name: "node".into(),
+        cmd: vec![
+            "/usr/bin/node".into(),
+            "-r".into(),
+            "preload.js".into(),
+            "/opt/@anthropic-ai/claude-code/cli.js".into(),
+        ],
+        memory_bytes: 1,
+        cpu_usage_raw: 0.0,
+    };
+    assert_eq!(direct_agent(&node_preloaded), Some("claude"));
+
+    let native_versioned = RawProcess {
+        pid: 11,
+        parent_pid: None,
+        name: "2.1.332".into(),
+        cmd: vec!["/home/alice/.local/share/claude/versions/2.1.332".into()],
+        memory_bytes: 1,
+        cpu_usage_raw: 0.0,
+    };
+    assert_eq!(direct_agent(&native_versioned), Some("claude"));
+
+    let unrelated_versioned = RawProcess {
+        pid: 12,
+        parent_pid: None,
+        name: "2.1.332".into(),
+        cmd: vec!["/opt/other/2.1.332".into()],
+        memory_bytes: 1,
+        cpu_usage_raw: 0.0,
+    };
+    assert_eq!(direct_agent(&unrelated_versioned), None);
+
+    let unrelated_with_agent_arg = RawProcess {
+        pid: 13,
+        parent_pid: None,
+        name: "node".into(),
+        cmd: vec!["node".into(), "server.js".into(), "claude".into()],
+        memory_bytes: 1,
+        cpu_usage_raw: 0.0,
+    };
+    assert_eq!(direct_agent(&unrelated_with_agent_arg), None);
+}

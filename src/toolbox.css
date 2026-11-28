@@ -43,7 +43,10 @@ main { max-width:none; padding:0; }
 .tool-state.running { color:var(--good); }
 .tool-value { display:block; font-size:12px; font-weight:500; margin:4px 0 2px; font-variant-numeric:tabular-nums; }
 .tool-info > .meta { font-size:11px; }
-.tool-connect { min-height:34px; padding:6px 10px; font-size:12px; border-radius:5px; }
+.tool-connect { min-height:34px; padding:6px 10px; font-size:12px; border-radius:5px; display:inline-flex; align-items:center; justify-content:center; gap:6px; }
+.tool-connect .spinner { width:12px; height:12px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:tool-spin .7s linear infinite; }
+@keyframes tool-spin { to { transform:rotate(360deg); } }
+@media (prefers-reduced-motion:reduce) { .tool-connect .spinner { animation-duration:2s; } }
 .quota-help { display:flex; min-width:26px; min-height:26px; padding:0; border-radius:50%; color:var(--muted); font-size:13px; }
 .quota-tooltip { display:none; position:absolute; z-index:1; inset-inline-start:0; width:min(22rem,100%); padding:8px 10px; border:1px solid var(--control); border-radius:7px; background:var(--surface); color:var(--text); box-shadow:0 4px 12px #0003; font-size:12px; line-height:1.5; }
 .quota-help-wrap:not([data-dismissed]):hover .quota-tooltip,
@@ -197,6 +200,7 @@ dialog h2 { font-size:18px; }
 #auth-start {margin-top:16px;}
 #auth-output {white-space:pre-wrap;overflow-wrap:anywhere;max-height:240px;overflow:auto;background:var(--soft);padding:12px;font-size:11px;line-height:1.5;}
 #auth-url,#auth-device {overflow-wrap:anywhere;}
+.auth-url-actions {display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 12px;}
 #auth-device {font-size:16px;font-weight:650;margin:12px 0;}
 #auth-message,#auth-error {font-size:12px;line-height:1.6;margin:12px 0;}
 #auth-paste {font-size:12px;line-height:1.6;margin-top:14px;}
@@ -235,3 +239,6 @@ dialog::backdrop {overflow:hidden;overscroll-behavior:contain;}
 .ez-empty-row td { padding:20px 8px; text-align:center !important; color:var(--muted); font-size:12px; line-height:1.5; }
 @media (max-width:340px) { .ez-gauges { gap:6px; } .ez-gauge-readout strong { font-size:20px; } }
 @media (forced-colors:active) { .ez-ring-fill { stroke:Highlight; filter:none; } .ez-mid-diamond { fill:Highlight; } }
+.dev-badge { display:inline-block; margin-left:6px; padding:1px 6px; border:1px solid var(--border); border-radius:999px; font-size:10px; font-weight:600; letter-spacing:.04em; text-transform:uppercase; color:var(--muted); vertical-align:middle; }
+dialog.logs-dialog { max-width:min(720px,calc(100vw - 24px)); width:100%; }
+.logs-content { max-height:min(50vh,420px); overflow:auto; margin-top:12px; padding:10px; border:1px solid var(--border); border-radius:6px; font-size:11px; line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; }
