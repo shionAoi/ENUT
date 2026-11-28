@@ -23,7 +23,6 @@ sha2 = "0.10"
 toml = "0.8"
 serde_yaml = "0.9"
 zeroize = "1"
-portable-pty = "=0.9.0"
 cap-std = "4"
 cap-fs-ext = "4"
 libc = "0.2"
@@ -32,6 +31,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 tokio = { version = "1", features = ["sync", "rt-multi-thread", "macros", "time", "process", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 tauri = { version = "2", optional = true, features = ["tray-icon"] }
+
+[target.'cfg(unix)'.dependencies]
+portable-pty = "=0.9.0"
 
 [build-dependencies]
 tauri-build = { version = "2", optional = true , features = [] }

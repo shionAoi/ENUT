@@ -49,6 +49,9 @@ pub fn installation_candidates(
                 dirs.push(home.join(".local/share/fnm/aliases/default/bin"));
             }
         }
+        if id == "antigravity" {
+            dirs.push(home.join(".gemini/bin"));
+        }
         if id == "lmstudio" {
             dirs.push(home.join(".lmstudio/bin"));
         }

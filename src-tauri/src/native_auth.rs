@@ -1,6 +1,12 @@
 //! Backend-only native LOGIN transport; never expose paths, argv, or keystrokes over IPC.
 use crate::auth_types::AuthProgress;
+#[cfg(unix)]
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+#[cfg(windows)]
+use std::{
+    os::windows::process::CommandExt,
+    process::{Command, Stdio},
+};
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -21,10 +27,16 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// A transient login attempt, owned by the backend permission/expiry manager.
 pub struct NativeSession {
+    #[cfg(unix)]
     child: Option<Box<dyn Child + Send + Sync>>,
+    #[cfg(unix)]
     master: Option<Box<dyn MasterPty + Send>>,
+    #[cfg(windows)]
+    child: Option<std::process::Child>,
     writer: Option<Box<dyn Write + Send>>,
     reader: Option<JoinHandle<()>>,
+    #[cfg(windows)]
+    stderr_reader: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
     output: Arc<Mutex<Output>>,
     progress: AuthProgress,
@@ -94,6 +106,51 @@ fn executable(path: &Path) -> bool {
     true
 }
 
+#[cfg(windows)]
+fn spawn_stream_reader<R: Read + Send + 'static>(
+    name: &str,
+    mut stream: R,
+    stop: Arc<AtomicBool>,
+    output: Arc<Mutex<Output>>,
+) -> Result<JoinHandle<()>, String> {
+    thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let mut bytes = Zeroizing::new([0u8; 2048]);
+            while !stop.load(Ordering::Acquire) {
+                match stream.read(&mut bytes[..]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let Ok(mut out) = output.lock() else {
+                            stop.store(true, Ordering::Release);
+                            break;
+                        };
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        out.ingest(&bytes[..n]);
+                        bytes.zeroize();
+                        if out.failed {
+                            stop.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        if !stop.load(Ordering::Acquire) {
+                            if let Ok(mut out) = output.lock() {
+                                out.failed = true;
+                            }
+                            stop.store(true, Ordering::Release);
+                        }
+                        break;
+                    }
+                }
+            }
+        })
+        .map_err(|_| ERROR.into())
+}
+
 impl NativeSession {
     /// Only the backend may supply its discovered executable and validated fixed login argv.
     /// This function does not establish consent or validate provider ownership of the binary.
@@ -102,91 +159,125 @@ impl NativeSession {
             return Err(ERROR.into());
         }
         let cwd = Neutral::create()?;
-        // API reference: https://docs.rs/portable-pty/0.9.0/portable_pty/
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows: 24,
-                cols: 100,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|_| ERROR)?;
-        // Unix duplicates share O_NONBLOCK: the reader can observe cancellation without
-        // retaining a blocking master fd forever if a descendant holds the slave open.
         #[cfg(unix)]
         {
+            // API reference: https://docs.rs/portable-pty/0.9.0/portable_pty/
+            let pair = native_pty_system()
+                .openpty(PtySize {
+                    rows: 24,
+                    cols: 1000,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|_| ERROR)?;
+            // Unix duplicates share O_NONBLOCK: the reader can observe cancellation without
+            // retaining a blocking master fd forever if a descendant holds the slave open.
             let fd = pair.master.as_raw_fd().ok_or(ERROR)?;
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
             if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
             {
                 return Err(ERROR.into());
             }
-        }
-        let mut reader = pair.master.try_clone_reader().map_err(|_| ERROR)?;
-        let writer = pair.master.take_writer().map_err(|_| ERROR)?;
-        let mut command = CommandBuilder::new(path);
-        command.args(args);
-        command.cwd(&cwd.0);
-        command.env("TERM", "dumb");
-        let child = pair.slave.spawn_command(command).map_err(|_| ERROR)?;
-        drop(pair.slave);
-        let mut session = Self {
-            child: Some(child),
-            master: Some(pair.master),
-            writer: Some(writer),
-            reader: None,
-            stop: Arc::new(AtomicBool::new(false)),
-            output: Arc::new(Mutex::new(Output::default())),
-            progress: AuthProgress::waiting("native"),
-            _cwd: cwd,
-            #[cfg(test)]
-            before_publish: None,
-        };
-        let stop = session.stop.clone();
-        let output = session.output.clone();
-        let mut killer = session.child.as_ref().ok_or(ERROR)?.clone_killer();
-        session.reader = Some(
-            thread::Builder::new()
-                .name("native-login-output".into())
-                .spawn(move || {
-                    let mut bytes = Zeroizing::new([0u8; 2048]);
-                    while !stop.load(Ordering::Acquire) {
-                        match reader.read(&mut bytes[..]) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                let Ok(mut out) = output.lock() else {
-                                    let _ = killer.kill();
-                                    break;
-                                };
-                                if stop.load(Ordering::Acquire) {
-                                    break;
-                                }
-                                out.ingest(&bytes[..n]);
-                                bytes.zeroize();
-                                if out.failed {
-                                    let _ = killer.kill();
-                                    break;
-                                }
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(5))
-                            }
-                            Err(_) => {
-                                if !stop.load(Ordering::Acquire) {
-                                    if let Ok(mut out) = output.lock() {
-                                        out.failed = true;
+            let mut reader = pair.master.try_clone_reader().map_err(|_| ERROR)?;
+            let writer = pair.master.take_writer().map_err(|_| ERROR)?;
+            let mut command = CommandBuilder::new(path);
+            command.args(args);
+            command.cwd(&cwd.0);
+            command.env("TERM", "dumb");
+            let child = pair.slave.spawn_command(command).map_err(|_| ERROR)?;
+            drop(pair.slave);
+            let mut session = Self {
+                child: Some(child),
+                master: Some(pair.master),
+                writer: Some(writer),
+                reader: None,
+                stop: Arc::new(AtomicBool::new(false)),
+                output: Arc::new(Mutex::new(Output::default())),
+                progress: AuthProgress::waiting("native"),
+                _cwd: cwd,
+                #[cfg(test)]
+                before_publish: None,
+            };
+            let stop = session.stop.clone();
+            let output = session.output.clone();
+            let mut killer = session.child.as_ref().ok_or(ERROR)?.clone_killer();
+            session.reader = Some(
+                thread::Builder::new()
+                    .name("native-login-output".into())
+                    .spawn(move || {
+                        let mut bytes = Zeroizing::new([0u8; 2048]);
+                        while !stop.load(Ordering::Acquire) {
+                            match reader.read(&mut bytes[..]) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    let Ok(mut out) = output.lock() else {
+                                        let _ = killer.kill();
+                                        break;
+                                    };
+                                    if stop.load(Ordering::Acquire) {
+                                        break;
                                     }
-                                    let _ = killer.kill();
+                                    out.ingest(&bytes[..n]);
+                                    bytes.zeroize();
+                                    if out.failed {
+                                        let _ = killer.kill();
+                                        break;
+                                    }
                                 }
-                                break;
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    thread::sleep(Duration::from_millis(5))
+                                }
+                                Err(_) => {
+                                    if !stop.load(Ordering::Acquire) {
+                                        if let Ok(mut out) = output.lock() {
+                                            out.failed = true;
+                                        }
+                                        let _ = killer.kill();
+                                    }
+                                    break;
+                                }
                             }
                         }
-                    }
-                })
-                .map_err(|_| ERROR)?,
-        );
-        Ok(session)
+                    })
+                    .map_err(|_| ERROR)?,
+            );
+            Ok(session)
+        }
+        #[cfg(windows)]
+        {
+            let mut child = Command::new(path)
+                .args(args)
+                .current_dir(&cwd.0)
+                .env("TERM", "dumb")
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|_| ERROR)?;
+            let stdin = child.stdin.take().ok_or(ERROR)?;
+            let stdout = child.stdout.take().ok_or(ERROR)?;
+            let stderr = child.stderr.take().ok_or(ERROR)?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let output = Arc::new(Mutex::new(Output::default()));
+            let stdout_reader =
+                spawn_stream_reader("native-login-stdout", stdout, stop.clone(), output.clone())?;
+            let stderr_reader =
+                spawn_stream_reader("native-login-stderr", stderr, stop.clone(), output.clone())?;
+            Ok(Self {
+                child: Some(child),
+                writer: Some(Box::new(stdin)),
+                reader: Some(stdout_reader),
+                stderr_reader: Some(stderr_reader),
+                stop,
+                output,
+                progress: AuthProgress::waiting("native"),
+                _cwd: cwd,
+                #[cfg(test)]
+                before_publish: None,
+            })
+        }
     }
 
     pub fn view(&self) -> AuthProgress {
@@ -197,6 +288,69 @@ impl NativeSession {
             result.output.clear();
             result
         })
+    }
+
+    fn extract_browser_url(output: &str) -> Option<String> {
+        fn trim_token(raw: &str) -> &str {
+            raw.trim_matches(|c: char| {
+                matches!(c, '"' | '\'' | '(' | ')' | '<' | '>' | '[' | ']' | ',' | ';')
+            })
+        }
+        let is_url_char = |c: char| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '-' | '.'
+                        | '_'
+                        | '~'
+                        | ':'
+                        | '/'
+                        | '?'
+                        | '#'
+                        | '['
+                        | ']'
+                        | '@'
+                        | '!'
+                        | '$'
+                        | '&'
+                        | '\''
+                        | '('
+                        | ')'
+                        | '*'
+                        | '+'
+                        | ','
+                        | ';'
+                        | '='
+                        | '%'
+                )
+        };
+        let mut search_from = 0;
+        while let Some(rel) = output[search_from..].find("https://") {
+            let start = search_from + rel;
+            let mut joined = String::new();
+            let mut lines = output[start..].lines();
+            if let Some(first) = lines.next() {
+                let first_token = first.split_whitespace().next().unwrap_or("");
+                joined.push_str(trim_token(first_token));
+                if first.trim_end().len() == first_token.len() {
+                    for line in lines {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty()
+                            || trimmed.contains(char::is_whitespace)
+                            || !trimmed.chars().all(is_url_char)
+                        {
+                            break;
+                        }
+                        joined.push_str(trim_token(trimmed));
+                    }
+                }
+            }
+            if crate::auth::valid_browser_url(&joined) {
+                return Some(joined);
+            }
+            search_from = start + "https://".len();
+        }
+        None
     }
 
     fn snapshot(&self) -> Result<AuthProgress, ()> {
@@ -215,6 +369,7 @@ impl NativeSession {
                         }
                         result.output.truncate(end);
                     }
+                    result.url = Self::extract_browser_url(&result.output);
                 }
                 _ => return Err(()),
             }
@@ -366,9 +521,16 @@ impl NativeSession {
             }
         }
         self.writer.take();
+        #[cfg(unix)]
         self.master.take();
         if let Some(reader) = self.reader.take() {
             // Never block on a reader retaining a platform-specific terminal handle.
+            if reader.is_finished() {
+                let _ = reader.join();
+            }
+        }
+        #[cfg(windows)]
+        if let Some(reader) = self.stderr_reader.take() {
             if reader.is_finished() {
                 let _ = reader.join();
             }
@@ -538,6 +700,15 @@ impl Output {
                 }
                 Escape::Csi => {
                     if (0x40..=0x7e).contains(&b) {
+                        if matches!(b, b'H' | b'f' | b'E' | b'B')
+                            && self.visible.last() != Some(&b'\n')
+                        {
+                            self.redact(b'\n');
+                        } else if b == b'C'
+                            && self.visible.last().is_some_and(|&c| c != b' ' && c != b'\n')
+                        {
+                            self.redact(b' ');
+                        }
                         self.escape = Escape::Text;
                     }
                 }
@@ -617,6 +788,7 @@ impl Neutral {
         if !path.is_absolute() {
             return Err(ERROR.into());
         }
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -630,5 +802,35 @@ impl Neutral {
 impl Drop for Neutral {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod url_extraction_tests {
+    use super::{NativeSession, Output};
+
+    #[test]
+    fn extracts_unwrapped_and_wrapped_google_oauth_urls() {
+        let unwrapped = "Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=test&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=openid&state=abc123\n\nThen paste the authorization code:\n";
+        assert_eq!(
+            NativeSession::extract_browser_url(unwrapped).as_deref(),
+            Some("https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=test&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=openid&state=abc123")
+        );
+
+        let wrapped = "Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=test&redirect_uri=https%3A\n%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=openid&state=abc123\n\nThen paste the authorization code:\n";
+        assert_eq!(
+            NativeSession::extract_browser_url(wrapped).as_deref(),
+            Some("https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=test&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=openid&state=abc123")
+        );
+
+        let mut out = Output::default();
+        out.ingest(
+            b"Open this link:\x1b[3;3Hhttps://accounts.google.com/o/oauth2/auth?client_id=test&state=abc123\x1b[5;1HThen paste the code",
+        );
+        let visible = String::from_utf8_lossy(&out.visible);
+        assert_eq!(
+            NativeSession::extract_browser_url(&visible).as_deref(),
+            Some("https://accounts.google.com/o/oauth2/auth?client_id=test&state=abc123")
+        );
     }
 }

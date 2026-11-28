@@ -25,3 +25,8 @@ export function connectionHint(agent: Agent, lang: Lang = 'en'): string {
   if (agent.id === 'antigravity') return 'Connect starts native Google sign-in with a browser and an authorization-code modal. Finish and connect remembers monitoring permission; later app starts reuse the CLI login without opening a browser. Revoke deletes saved monitor history and approval, not native credentials.';
   return 'Connect grants permission to check native status, read local rollout/session token logs where supported, and reuse a saved login. It does not start sign-in. Unavailable status or quotas do not mean you are logged out.';
 }
+
+// Approved tools reconnect automatically on app start; show them as connecting until the first refresh ends.
+export function bootConnecting(agents: Agent[], approved: Set<string>, connecting: Set<string>): Set<string> {
+  return new Set([...connecting, ...agents.filter(a => approved.has(a.id) && !a.connected && a.authentication !== 'required').map(a => a.id)]);
+}

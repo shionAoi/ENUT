@@ -116,3 +116,28 @@ fn unsafe_names_invalid_config_and_oversized_manifests_are_omitted() {
     h.put(".codex/config.toml", "bad [toml");
     assert!(context::read_local(&h.0, "codex").unwrap().mcps.is_empty());
 }
+
+#[test]
+fn large_claude_json_and_settings_json_mcps_are_discovered_while_oversized_skills_stay_rejected() {
+    let h = Home::new();
+    let pad = "x".repeat(320_000);
+    h.put(
+        ".claude.json",
+        &format!(r#"{{"padding":"{pad}","mcpServers":{{"from-claude-json":{{"command":"npx"}}}}}}"#),
+    );
+    h.put(
+        ".claude/settings.json",
+        r#"{"mcpServers":{"from-settings":{"command":"node"},"from-claude-json":{"command":"dup"}}}"#,
+    );
+    h.put(".claude/skills/huge/SKILL.md", &"x".repeat(300_000));
+    h.put(
+        ".codex/config.toml",
+        &format!("[mcp_servers.oversized]\ncommand='{}'\n", "x".repeat(300_000)),
+    );
+    let c = context::read_local(&h.0, "claude").unwrap();
+    assert_eq!(c.mcps.len(), 2);
+    assert!(c.mcps.iter().any(|m| m.name == "from-claude-json"));
+    assert!(c.mcps.iter().any(|m| m.name == "from-settings"));
+    assert!(c.skills.is_empty());
+    assert!(context::read_local(&h.0, "codex").unwrap().mcps.is_empty());
+}

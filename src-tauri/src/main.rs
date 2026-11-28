@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use ai_usage_monitor::billing::{BillingStore, ReportingClient};
 use ai_usage_monitor::{LocalStatus, Service, Snapshot, SystemDiscovery};
 use tauri::{
@@ -292,30 +294,90 @@ async fn auth_open_browser(
     auth: State<'_, Authentication>,
 ) -> Result<(), String> {
     let url = auth.manager.browser_url(&attempt_id).await?;
-    #[cfg(target_os = "linux")]
-    let mut command = tokio::process::Command::new("/usr/bin/xdg-open");
-    #[cfg(target_os = "macos")]
-    let mut command = tokio::process::Command::new("/usr/bin/open");
     #[cfg(target_os = "windows")]
-    let mut command = {
-        let root = std::env::var_os("SystemRoot")
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .ok_or("Windows browser launcher unavailable.")?;
-        let mut c = tokio::process::Command::new(root.join("System32/rundll32.exe"));
-        c.arg("url.dll,FileProtocolHandler");
-        c
-    };
-    command
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let result = tokio::time::timeout(std::time::Duration::from_secs(5), command.status()).await;
-    match result {
-        Ok(Ok(s)) if s.success() => Ok(()),
-        _ => Err("Could not open the sign-in page. Use the displayed provider URL.".into()),
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_co_init: u32) -> i32;
+            fn CoUninitialize();
+        }
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                operation: *const u16,
+                file: *const u16,
+                parameters: *const u16,
+                directory: *const u16,
+                show_cmd: i32,
+            ) -> isize;
+        }
+        let launched = tokio::task::spawn_blocking(move || {
+            let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2 | 0x4) };
+            let op: Vec<u16> = std::ffi::OsStr::new("open")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let target: Vec<u16> = std::ffi::OsStr::new(&url)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let result = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    op.as_ptr(),
+                    target.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                )
+            };
+            if hr == 0 || hr == 1 {
+                unsafe { CoUninitialize() };
+            }
+            if result > 32 {
+                return true;
+            }
+            std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .is_some_and(|root| {
+                    std::process::Command::new(root.join("explorer.exe"))
+                        .arg(&url)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .is_ok()
+                })
+        })
+        .await
+        .unwrap_or(false);
+        return if launched {
+            Ok(())
+        } else {
+            Err("Could not open the sign-in page. Use the displayed provider URL.".into())
+        };
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        #[cfg(target_os = "linux")]
+        let mut command = tokio::process::Command::new("/usr/bin/xdg-open");
+        #[cfg(target_os = "macos")]
+        let mut command = tokio::process::Command::new("/usr/bin/open");
+        command
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(5), command.status()).await;
+        match result {
+            Ok(Ok(s)) if s.success() => Ok(()),
+            _ => Err("Could not open the sign-in page. Use the displayed provider URL.".into()),
+        }
     }
 }
 
@@ -456,8 +518,11 @@ fn main() {
             // The normal window remains usable on desktops without tray support.
             if tray.is_none() {
                 eprintln!("System tray unavailable; use the application window.");
-            } else if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_skip_taskbar(true);
+            } else {
+                #[cfg(not(target_os = "windows"))]
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.set_skip_taskbar(true);
+                }
             }
             app.manage(Panel { icon: tray, menu });
             // The backend, not the hidden webview, owns background monitoring.
